@@ -436,4 +436,28 @@ jobs:
             "environment": "client",
             "mixins": ["phonelinkbridge.mixins.json"],
             "depends": {
-              "fabricl
+              "fabricloader": ">=0.17.0",
+              "minecraft": "*",
+              "java": ">=25",
+              "phonelink": "*"
+            }
+          }
+          PHONELINK_EOF_7
+          mkdir -p src/main/resources
+          cat > src/main/resources/phonelinkbridge.mixins.json <<'PHONELINK_EOF_8'
+          {
+            "required": true,
+            "minVersion": "0.8",
+            "package": "dev.phonelinkbridge.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "client": ["AudioIOMixin"],
+            "injectors": { "defaultRequire": 1 }
+          }
+          PHONELINK_EOF_8
+      - name: Build
+        run: gradle build --no-daemon
+      - name: Upload mod jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: phonelink-openal-bridge
+          path: build/libs/phonelink-openal-bridge-*.jar
