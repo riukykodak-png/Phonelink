@@ -1,1 +1,439 @@
+name: Build PhoneLink OpenAL Bridge
 
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.4.1'
+      - name: Create project files
+        run: |
+          cat > build.gradle <<'PHONELINK_EOF_0'
+          plugins {
+              id 'net.fabricmc.fabric-loom' version '1.15-SNAPSHOT'
+          }
+
+          version = '1.0.0'
+          group = 'dev.phonelinkbridge'
+          base { archivesName = 'phonelink-openal-bridge' }
+
+          repositories {
+              maven { url = 'https://maven.fabricmc.net/' }
+              mavenCentral()
+          }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+          }
+
+          java {
+              sourceCompatibility = JavaVersion.VERSION_25
+              targetCompatibility = JavaVersion.VERSION_25
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              options.release = 25
+          }
+          PHONELINK_EOF_0
+          cat > gradle.properties <<'PHONELINK_EOF_1'
+          org.gradle.jvmargs=-Xmx2G
+          minecraft_version=26.3
+          loader_version=0.20.1
+          PHONELINK_EOF_1
+          cat > settings.gradle <<'PHONELINK_EOF_2'
+          pluginManagement {
+              repositories {
+                  maven { url = 'https://maven.fabricmc.net/' }
+                  gradlePluginPortal()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = 'phonelink-openal-bridge'
+          PHONELINK_EOF_2
+          mkdir -p src/main/java/dev/phonelinkbridge
+          cat > src/main/java/dev/phonelinkbridge/BridgeAudio.java <<'PHONELINK_EOF_3'
+          package dev.phonelinkbridge;
+
+          import javax.sound.sampled.AudioFormat;
+          import javax.sound.sampled.AudioSystem;
+          import javax.sound.sampled.DataLine;
+          import javax.sound.sampled.Mixer;
+          import javax.sound.sampled.SourceDataLine;
+          import javax.sound.sampled.TargetDataLine;
+
+          /** Decides whether Java Sound can be used; OpenAL is the fallback. */
+          public final class BridgeAudio {
+              private BridgeAudio() { }
+
+              public static boolean javaSoundHasMic(AudioFormat fmt) {
+                  try {
+                      DataLine.Info info = new DataLine.Info(TargetDataLine.class, fmt);
+                      for (Mixer.Info mi : AudioSystem.getMixerInfo()) {
+                          if (AudioSystem.getMixer(mi).isLineSupported(info)) return true;
+                      }
+                  } catch (Throwable ignored) { }
+                  return false;
+              }
+
+              public static boolean javaSoundHasSpeaker(AudioFormat fmt) {
+                  try {
+                      return AudioSystem.isLineSupported(new DataLine.Info(SourceDataLine.class, fmt));
+                  } catch (Throwable ignored) {
+                      return false;
+                  }
+              }
+          }
+          PHONELINK_EOF_3
+          mkdir -p src/main/java/dev/phonelinkbridge
+          cat > src/main/java/dev/phonelinkbridge/OpenALSourceDataLine.java <<'PHONELINK_EOF_4'
+          package dev.phonelinkbridge;
+
+          import java.nio.ByteBuffer;
+          import java.util.ArrayDeque;
+          import javax.sound.sampled.AudioFormat;
+          import javax.sound.sampled.Control;
+          import javax.sound.sampled.DataLine;
+          import javax.sound.sampled.LineListener;
+          import javax.sound.sampled.LineUnavailableException;
+          import javax.sound.sampled.SourceDataLine;
+          import org.lwjgl.openal.AL10;
+
+          /** Speaker output through OpenAL (16-bit mono/stereo), exposed as a SourceDataLine. */
+          public final class OpenALSourceDataLine implements SourceDataLine {
+              private static final int BUFFERS = 12;
+              private static final int CHUNK = 4096;
+
+              private AudioFormat format = new AudioFormat(48000f, 16, 1, true, false);
+              private int alFormat = AL10.AL_FORMAT_MONO16;
+              private int source = 0;
+              private int[] buffers;
+              private final ArrayDeque<Integer> free = new ArrayDeque<>();
+              private ByteBuffer staging;
+              private boolean open = false;
+              private boolean running = false;
+              private long framesWritten = 0L;
+
+              @Override
+              public void open(AudioFormat fmt, int bufferSize) throws LineUnavailableException {
+                  if (open) throw new IllegalStateException("already open");
+                  if (fmt.getSampleSizeInBits() != 16 || fmt.getChannels() < 1 || fmt.getChannels() > 2) {
+                      throw new LineUnavailableException("only 16-bit mono/stereo supported");
+                  }
+                  alFormat = fmt.getChannels() == 1 ? AL10.AL_FORMAT_MONO16 : AL10.AL_FORMAT_STEREO16;
+                  AL10.alGetError();
+                  int src = AL10.alGenSources();
+                  if (AL10.alGetError() != AL10.AL_NO_ERROR || src == 0) {
+                      throw new LineUnavailableException("OpenAL source could not be created");
+                  }
+                  source = src;
+                  buffers = new int[BUFFERS];
+                  AL10.alGenBuffers(buffers);
+                  free.clear();
+                  for (int b : buffers) free.add(b);
+                  AL10.alSourcei(source, AL10.AL_SOURCE_RELATIVE, AL10.AL_TRUE);
+                  AL10.alSource3f(source, AL10.AL_POSITION, 0f, 0f, 0f);
+                  staging = ByteBuffer.allocateDirect(CHUNK);
+                  format = fmt;
+                  open = true;
+              }
+
+              @Override public void open(AudioFormat fmt) throws LineUnavailableException { open(fmt, 48000 * 2); }
+              @Override public void open() throws LineUnavailableException { open(format); }
+
+              private void reclaim() {
+                  if (!open) return;
+                  int n = AL10.alGetSourcei(source, AL10.AL_BUFFERS_PROCESSED);
+                  for (int i = 0; i < n; i++) free.add(AL10.alSourceUnqueueBuffers(source));
+              }
+
+              private void ensurePlaying() {
+                  if (!open || !running) return;
+                  int queued = BUFFERS - free.size();
+                  int state = AL10.alGetSourcei(source, AL10.AL_SOURCE_STATE);
+                  if (state != AL10.AL_PLAYING && queued >= 2) AL10.alSourcePlay(source);
+              }
+
+              @Override
+              public int write(byte[] b, int off, int len) {
+                  if (!open) return 0;
+                  int frameSize = format.getFrameSize();
+                  int written = 0;
+                  while (written < len && open) {
+                      reclaim();
+                      if (free.isEmpty()) {
+                          ensurePlaying();
+                          try { Thread.sleep(2); } catch (InterruptedException e) { Thread.currentThread().interrupt(); break; }
+                          continue;
+                      }
+                      int n = Math.min(CHUNK, len - written);
+                      n -= n % frameSize;
+                      if (n <= 0) break;
+                      staging.clear();
+                      staging.put(b, off + written, n);
+                      staging.flip();
+                      int buf = free.poll();
+                      AL10.alBufferData(buf, alFormat, staging, (int) format.getSampleRate());
+                      AL10.alSourceQueueBuffers(source, buf);
+                      written += n;
+                      framesWritten += n / frameSize;
+                      ensurePlaying();
+                  }
+                  return written;
+              }
+
+              @Override
+              public void start() {
+                  if (!open) return;
+                  running = true;
+                  ensurePlaying();
+              }
+
+              @Override
+              public void stop() {
+                  if (!open) return;
+                  running = false;
+                  AL10.alSourcePause(source);
+              }
+
+              @Override
+              public void close() {
+                  if (!open) return;
+                  running = false;
+                  AL10.alSourceStop(source);
+                  int n = AL10.alGetSourcei(source, AL10.AL_BUFFERS_PROCESSED);
+                  for (int i = 0; i < n; i++) AL10.alSourceUnqueueBuffers(source);
+                  AL10.alDeleteSources(source);
+                  AL10.alDeleteBuffers(buffers);
+                  free.clear();
+                  open = false;
+                  source = 0;
+              }
+
+              @Override
+              public void drain() {
+                  long end = System.currentTimeMillis() + 1000;
+                  while (open && running && System.currentTimeMillis() < end) {
+                      reclaim();
+                      if (free.size() == BUFFERS) return;
+                      try { Thread.sleep(5); } catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }
+                  }
+              }
+
+              @Override
+              public void flush() {
+                  if (!open) return;
+                  AL10.alSourceStop(source);
+                  reclaim();
+                  if (running) ensurePlaying();
+              }
+
+              @Override public int available() { reclaim(); return free.size() * CHUNK; }
+              @Override public boolean isOpen() { return open; }
+              @Override public boolean isRunning() { return running; }
+              @Override public boolean isActive() { return running; }
+              @Override public int getBufferSize() { return BUFFERS * CHUNK; }
+              @Override public AudioFormat getFormat() { return format; }
+              @Override public int getFramePosition() { return (int) framesWritten; }
+              @Override public long getLongFramePosition() { return framesWritten; }
+              @Override public long getMicrosecondPosition() { return (long) (framesWritten * 1_000_000.0 / format.getSampleRate()); }
+              @Override public float getLevel() { return -1f; }
+              @Override public javax.sound.sampled.Line.Info getLineInfo() { return new DataLine.Info(SourceDataLine.class, format); }
+              @Override public void addLineListener(LineListener l) { }
+              @Override public void removeLineListener(LineListener l) { }
+              @Override public Control[] getControls() { return new Control[0]; }
+              @Override public boolean isControlSupported(Control.Type t) { return false; }
+              @Override public Control getControl(Control.Type t) { throw new IllegalArgumentException("no controls"); }
+          }
+          PHONELINK_EOF_4
+          mkdir -p src/main/java/dev/phonelinkbridge
+          cat > src/main/java/dev/phonelinkbridge/OpenALTargetDataLine.java <<'PHONELINK_EOF_5'
+          package dev.phonelinkbridge;
+
+          import java.nio.ByteBuffer;
+          import java.nio.ByteOrder;
+          import java.nio.ShortBuffer;
+          import javax.sound.sampled.AudioFormat;
+          import javax.sound.sampled.Control;
+          import javax.sound.sampled.DataLine;
+          import javax.sound.sampled.LineListener;
+          import javax.sound.sampled.LineUnavailableException;
+          import javax.sound.sampled.TargetDataLine;
+          import org.lwjgl.openal.AL10;
+          import org.lwjgl.openal.ALC10;
+          import org.lwjgl.openal.ALC11;
+
+          /** Microphone capture through OpenAL (mono 16-bit), exposed as a TargetDataLine. */
+          public final class OpenALTargetDataLine implements TargetDataLine {
+              private final String deviceName;
+              private AudioFormat format = new AudioFormat(48000f, 16, 1, true, false);
+              private long device = 0L;
+              private boolean running = false;
+              private int bufferBytes = 48000 * 2;
+              private long framesRead = 0L;
+
+              public OpenALTargetDataLine(String deviceName) {
+                  this.deviceName = deviceName;
+              }
+
+              @Override
+              public void open(AudioFormat fmt, int bufferSize) throws LineUnavailableException {
+                  if (device != 0L) throw new IllegalStateException("already open");
+                  if (fmt.getChannels() != 1 || fmt.getSampleSizeInBits() != 16) {
+                      throw new LineUnavailableException("only mono 16-bit supported");
+                  }
+                  int frames = Math.max(bufferSize / 2, 4096);
+                  long dev = ALC11.alcCaptureOpenDevice(deviceName, (int) fmt.getSampleRate(), AL10.AL_FORMAT_MONO16, frames);
+                  if (dev == 0L) throw new LineUnavailableException("OpenAL capture device could not be opened");
+                  this.device = dev;
+                  this.format = fmt;
+                  this.bufferBytes = frames * 2;
+              }
+
+              @Override public void open(AudioFormat fmt) throws LineUnavailableException { open(fmt, 48000 * 2); }
+              @Override public void open() throws LineUnavailableException { open(format); }
+
+              @Override
+              public void start() {
+                  if (device != 0L && !running) {
+                      ALC11.alcCaptureStart(device);
+                      running = true;
+                  }
+              }
+
+              @Override
+              public void stop() {
+                  if (device != 0L && running) {
+                      ALC11.alcCaptureStop(device);
+                      running = false;
+                  }
+              }
+
+              @Override
+              public void close() {
+                  if (device == 0L) return;
+                  stop();
+                  ALC11.alcCaptureCloseDevice(device);
+                  device = 0L;
+              }
+
+              private int pendingFrames() {
+                  if (device == 0L) return 0;
+                  return ALC10.alcGetInteger(device, ALC11.ALC_CAPTURE_SAMPLES);
+              }
+
+              @Override public int available() { return pendingFrames() * 2; }
+
+              @Override
+              public int read(byte[] b, int off, int len) {
+                  if (device == 0L) return 0;
+                  int frames = Math.min(pendingFrames(), len / 2);
+                  if (frames <= 0) {
+                      try { Thread.sleep(5); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                      frames = Math.min(pendingFrames(), len / 2);
+                      if (frames <= 0) return 0;
+                  }
+                  ByteBuffer raw = ByteBuffer.allocateDirect(frames * 2).order(ByteOrder.nativeOrder());
+                  ALC11.alcCaptureSamples(device, raw, frames);
+                  ShortBuffer shorts = raw.asShortBuffer();
+                  for (int i = 0; i < frames; i++) {
+                      short s = shorts.get(i);
+                      b[off + i * 2] = (byte) (s & 0xFF);
+                      b[off + i * 2 + 1] = (byte) ((s >> 8) & 0xFF);
+                  }
+                  framesRead += frames;
+                  return frames * 2;
+              }
+
+              @Override public boolean isOpen() { return device != 0L; }
+              @Override public boolean isRunning() { return running; }
+              @Override public boolean isActive() { return running; }
+              @Override public void drain() { }
+              @Override public void flush() {
+                  byte[] tmp = new byte[4096];
+                  while (device != 0L && pendingFrames() > 0) read(tmp, 0, tmp.length);
+              }
+              @Override public int getBufferSize() { return bufferBytes; }
+              @Override public AudioFormat getFormat() { return format; }
+              @Override public int getFramePosition() { return (int) framesRead; }
+              @Override public long getLongFramePosition() { return framesRead; }
+              @Override public long getMicrosecondPosition() { return (long) (framesRead * 1_000_000.0 / format.getSampleRate()); }
+              @Override public float getLevel() { return -1f; }
+              @Override public javax.sound.sampled.Line.Info getLineInfo() { return new DataLine.Info(TargetDataLine.class, format); }
+              @Override public void addLineListener(LineListener l) { }
+              @Override public void removeLineListener(LineListener l) { }
+              @Override public Control[] getControls() { return new Control[0]; }
+              @Override public boolean isControlSupported(Control.Type t) { return false; }
+              @Override public Control getControl(Control.Type t) { throw new IllegalArgumentException("no controls"); }
+          }
+          PHONELINK_EOF_5
+          mkdir -p src/main/java/dev/phonelinkbridge/mixin
+          cat > src/main/java/dev/phonelinkbridge/mixin/AudioIOMixin.java <<'PHONELINK_EOF_6'
+          package dev.phonelinkbridge.mixin;
+
+          import dev.phonelinkbridge.BridgeAudio;
+          import dev.phonelinkbridge.OpenALSourceDataLine;
+          import dev.phonelinkbridge.OpenALTargetDataLine;
+          import javax.sound.sampled.AudioFormat;
+          import javax.sound.sampled.AudioSystem;
+          import javax.sound.sampled.LineUnavailableException;
+          import javax.sound.sampled.SourceDataLine;
+          import javax.sound.sampled.TargetDataLine;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.Redirect;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+          @Mixin(targets = "dev.phonelink.call.AudioIO")
+          public abstract class AudioIOMixin {
+
+              @Inject(
+                  method = "openMic(Ljavax/sound/sampled/AudioFormat;)Ljavax/sound/sampled/TargetDataLine;",
+                  at = @At("HEAD"),
+                  cancellable = true
+              )
+              private static void bridge$openMic(AudioFormat fmt, CallbackInfoReturnable<TargetDataLine> cir) {
+                  if (!BridgeAudio.javaSoundHasMic(fmt)) {
+                      cir.setReturnValue(new OpenALTargetDataLine(null));
+                  }
+              }
+
+              @Redirect(
+                  method = "playLoop",
+                  at = @At(
+                      value = "INVOKE",
+                      target = "Ljavax/sound/sampled/AudioSystem;getSourceDataLine(Ljavax/sound/sampled/AudioFormat;)Ljavax/sound/sampled/SourceDataLine;"
+                  )
+              )
+              private static SourceDataLine bridge$speaker(AudioFormat fmt) throws LineUnavailableException {
+                  if (BridgeAudio.javaSoundHasSpeaker(fmt)) {
+                      return AudioSystem.getSourceDataLine(fmt);
+                  }
+                  return new OpenALSourceDataLine();
+              }
+          }
+          PHONELINK_EOF_6
+          mkdir -p src/main/resources
+          cat > src/main/resources/fabric.mod.json <<'PHONELINK_EOF_7'
+          {
+            "schemaVersion": 1,
+            "id": "phonelink_openal_bridge",
+            "version": "1.0.0",
+            "name": "PhoneLink OpenAL Bridge",
+            "description": "Lets PhoneLink use the microphone and speaker through OpenAL when Java Sound is unavailable (Android launchers, some Linux setups).",
+            "authors": ["community"],
+            "license": "MIT",
+            "environment": "client",
+            "mixins": ["phonelinkbridge.mixins.json"],
+            "depends": {
+              "fabricl
